@@ -1,0 +1,518 @@
+/*
+かんたん同時配信 (Kantan Simulcast)
+Copyright (C) 2026 Challenger
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>
+*/
+
+// 試作 0.3: 複数のサイトへ、サイトごとに「OBSの画面」か「横画面」(hcanvas.cpp)を選んで、OBS から直接配信する。
+// 仕組み(サイトごと): 選んだ画面の映像 → そのサイト専用のエンコーダー → rtmp 出力。
+// OBS 本体の配信とは別に動くので、本体の「配信開始」と同時に使える。
+
+#include <obs-module.h>
+#include <obs-frontend-api.h>
+#include <plugin-support.h>
+#include "kantan.hpp"
+#include <util/platform.h>
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDockWidget>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QMetaObject>
+#include <QPointer>
+#include <QPushButton>
+#include <QSpinBox>
+#include <QTabWidget>
+#include <QVBoxLayout>
+#include <QWidget>
+
+#include <string>
+#include <vector>
+
+namespace {
+
+const char *pick_video_encoder()
+{
+	// 速い順に、入っているものを使う(NVIDIA → AMD → Intel → CPU)
+	static const char *ids[] = {"obs_nvenc_h264_tex", "jim_nvenc", "h264_texture_amf", "obs_qsv11_v2", "obs_x264"};
+	for (const char *want : ids) {
+		const char *id = nullptr;
+		for (size_t i = 0; obs_enum_encoder_types(i, &id); i++) {
+			if (strcmp(id, want) == 0)
+				return want;
+		}
+	}
+	return "obs_x264";
+}
+
+// 送る画面
+enum Screen { SCREEN_MAIN = 0, SCREEN_HORIZONTAL = 1 };
+const char *SCREEN_LABELS[] = {"OBSの画面", "横画面"};
+
+struct SiteDef {
+	const char *id;
+	const char *title;
+	const char *server; // よく使う送り先(空なら手で入れる)
+	int screen;         // Screen
+	int kbps;
+};
+const SiteDef SITES[] = {
+	{"youtube_h", "YouTube 横", "rtmp://a.rtmp.youtube.com/live2", SCREEN_HORIZONTAL, 6000},
+	{"youtube_v", "YouTube 縦", "rtmp://a.rtmp.youtube.com/live2", SCREEN_MAIN, 6000},
+	{"twitch", "Twitch", "rtmp://live.twitch.tv/app", SCREEN_HORIZONTAL, 6000},
+	{"tiktok", "TikTok LIVE", "", SCREEN_MAIN, 6000},
+	{"other", "その他", "", SCREEN_HORIZONTAL, 6000},
+};
+const int SITE_COUNT = (int)(sizeof(SITES) / sizeof(SITES[0]));
+
+class SimulcastDock;
+
+// 1つのサイトぶんの設定と、配信の部品
+struct Site {
+	SimulcastDock *owner = nullptr;
+	int index = 0;
+	QCheckBox *use = nullptr;
+	QLineEdit *server = nullptr, *key = nullptr;
+	QComboBox *screen = nullptr;
+	QSpinBox *bitrate = nullptr;
+	QLabel *status = nullptr;
+	bool failed = false;
+
+	obs_encoder_t *venc = nullptr;
+	obs_encoder_t *aenc = nullptr;
+	obs_service_t *service = nullptr;
+	obs_output_t *output = nullptr;
+
+	bool running() const { return output != nullptr; }
+};
+
+class SimulcastDock : public QWidget {
+public:
+	explicit SimulcastDock(QWidget *parent = nullptr) : QWidget(parent)
+	{
+		tabs = new QTabWidget;
+		for (int i = 0; i < SITE_COUNT; i++)
+			sites.push_back(make_site(i));
+
+		button = new QPushButton("配信開始");
+		summary = new QLabel("止まっています");
+		summary->setWordWrap(true);
+
+		auto *box = new QVBoxLayout(this);
+		box->addWidget(tabs);
+		box->addWidget(button);
+		box->addWidget(summary);
+		box->addStretch(1);
+
+		connect(button, &QPushButton::clicked, [this]() { any_running() ? stop_all() : start_all(); });
+
+		load();
+		obs_frontend_add_event_callback(on_event, this);
+		kantan::hcanvas_set_cleanup_callback(on_hcanvas_cleanup, this);
+	}
+
+	~SimulcastDock() override
+	{
+		obs_frontend_remove_event_callback(on_event, this);
+		kantan::hcanvas_set_cleanup_callback(nullptr, nullptr);
+		for (Site *s : sites) {
+			stop(s, nullptr);
+			delete s;
+		}
+		sites.clear();
+	}
+
+	void shutdown()
+	{
+		save();
+		for (Site *s : sites)
+			stop(s, nullptr);
+	}
+
+	// 横画面がなくなる前(シーンコレクションの切り替え・終了): 横画面を送っているサイトを止める
+	static void on_hcanvas_cleanup(void *data)
+	{
+		auto *self = static_cast<SimulcastDock *>(data);
+		for (Site *s : self->sites)
+			if (s->running() && s->screen->currentIndex() == SCREEN_HORIZONTAL)
+				self->stop(s, nullptr);
+		self->update_summary();
+	}
+
+	// 出力が止まった時(相手に切られた・つながらない)。OBS の別の糸から呼ばれるので、画面の糸へ回す
+	static void on_output_stop(void *data, calldata_t *cd)
+	{
+		auto *site = static_cast<Site *>(data);
+		long long code = calldata_int(cd, "code");
+		QPointer<SimulcastDock> guard(site->owner);
+		QMetaObject::invokeMethod(
+			site->owner,
+			[guard, site, code]() {
+				if (!guard)
+					return;
+				if (code == OBS_OUTPUT_SUCCESS) {
+					guard->stop(site, nullptr);
+				} else {
+					QString why = QString("止まりました(つながりませんでした。URLとキーを確かめてください。番号 %1)").arg(code);
+					guard->stop(site, &why);
+				}
+				guard->update_summary();
+			},
+			Qt::QueuedConnection);
+	}
+
+private:
+	QTabWidget *tabs;
+	std::vector<Site *> sites;
+	QPushButton *button;
+	QLabel *summary;
+	bool dockShown = false;
+	bool hdockShown = false;
+
+	Site *make_site(int i)
+	{
+		const SiteDef &def = SITES[i];
+		auto *s = new Site;
+		s->owner = this;
+		s->index = i;
+
+		auto *page = new QWidget;
+		auto *form = new QFormLayout(page);
+		s->use = new QCheckBox("このサイトに配信する");
+		s->server = new QLineEdit(def.server);
+		s->server->setPlaceholderText("rtmp://...");
+		s->key = new QLineEdit;
+		s->key->setEchoMode(QLineEdit::Password);
+		auto *showKey = new QCheckBox("表示");
+		auto *keyRow = new QHBoxLayout;
+		keyRow->addWidget(s->key, 1);
+		keyRow->addWidget(showKey);
+		s->screen = new QComboBox;
+		for (const char *l : SCREEN_LABELS)
+			s->screen->addItem(l);
+		s->screen->setCurrentIndex(def.screen);
+		s->bitrate = new QSpinBox;
+		s->bitrate->setRange(500, 51000);
+		s->bitrate->setSingleStep(500);
+		s->bitrate->setSuffix(" kbps");
+		s->bitrate->setValue(def.kbps);
+		s->status = new QLabel("止まっています");
+		s->status->setWordWrap(true);
+
+		form->addRow(s->use);
+		form->addRow("サーバーURL", s->server);
+		form->addRow("ストリームキー", keyRow);
+		form->addRow("送る画面", s->screen);
+		form->addRow("画質", s->bitrate);
+		form->addRow(s->status);
+		tabs->addTab(page, def.title);
+
+		connect(showKey, &QCheckBox::toggled,
+			[s](bool on) { s->key->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password); });
+		connect(s->use, &QCheckBox::toggled, [this, s](bool) { mark_tab(s); });
+		return s;
+	}
+
+	void mark_tab(Site *s)
+	{
+		QString t = SITES[s->index].title;
+		if (s->running())
+			t = "● " + t;
+		else if (s->use->isChecked())
+			t = "○ " + t;
+		tabs->setTabText(s->index, t);
+	}
+
+	bool any_running() const
+	{
+		for (Site *s : sites)
+			if (s->running())
+				return true;
+		return false;
+	}
+
+	static void on_event(enum obs_frontend_event event, void *data)
+	{
+		auto *self = static_cast<SimulcastDock *>(data);
+		switch (event) {
+		case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+			self->show_dock_first_time();
+			// 開発中の自動テスト用(この環境変数があるときだけ、起動したらすぐ配信を始める)
+			if (getenv("KANTAN_SIMULCAST_TEST_AUTOSTART"))
+				self->start_all();
+			break;
+		case OBS_FRONTEND_EVENT_EXIT:
+			self->shutdown();
+			break;
+		default:
+			break;
+		}
+	}
+
+	// 入れて最初の起動だけ、パネルを見える状態にする(OBS は新しいパネルを隠して追加するため)
+	void show_dock_first_time()
+	{
+		if (!dockShown) {
+			if (auto *d = qobject_cast<QDockWidget *>(parentWidget())) {
+				d->setVisible(true);
+				d->raise();
+			}
+			dockShown = true;
+		}
+		if (!hdockShown) {
+			kantan::hcanvas_show_dock();
+			hdockShown = true;
+		}
+		save();
+	}
+
+
+	// 設定はこのプラグイン専用のファイルに置く(OBSのプロファイルと同じく、パソコンの中だけ)
+	static std::string config_file()
+	{
+		char *dir = obs_module_config_path("");
+		if (dir) {
+			os_mkdirs(dir);
+			bfree(dir);
+		}
+		char *p = obs_module_config_path("settings.json");
+		std::string s = p ? p : "";
+		bfree(p);
+		return s;
+	}
+
+	void load()
+	{
+		obs_data_t *d = obs_data_create_from_json_file(config_file().c_str());
+		if (!d)
+			return;
+		dockShown = obs_data_get_bool(d, "dock_shown");
+		hdockShown = obs_data_get_bool(d, "hdock_shown");
+		obs_data_t *all = obs_data_get_obj(d, "sites");
+		for (Site *s : sites) {
+			obs_data_t *o = all ? obs_data_get_obj(all, SITES[s->index].id) : nullptr;
+			bool old = false;
+			// 試作 0.1 の1サイトぶんの設定は「その他」に入れる
+			if (!o && !all && strcmp(SITES[s->index].id, "other") == 0 && obs_data_has_user_value(d, "server")) {
+				o = d;
+				obs_data_addref(o);
+				old = true;
+			}
+			if (!o)
+				continue;
+			s->use->setChecked(old || obs_data_get_bool(o, "use"));
+			if (obs_data_has_user_value(o, "server"))
+				s->server->setText(QString::fromUtf8(obs_data_get_string(o, "server")));
+			s->key->setText(QString::fromUtf8(obs_data_get_string(o, "key")));
+			if (obs_data_has_user_value(o, "screen")) {
+				int z = (int)obs_data_get_int(o, "screen");
+				if (z == SCREEN_MAIN || z == SCREEN_HORIZONTAL)
+					s->screen->setCurrentIndex(z);
+			}
+			if (obs_data_has_user_value(o, "bitrate"))
+				s->bitrate->setValue((int)obs_data_get_int(o, "bitrate"));
+			obs_data_release(o);
+			mark_tab(s);
+		}
+		obs_data_release(all);
+		obs_data_release(d);
+	}
+
+	void save()
+	{
+		obs_data_t *d = obs_data_create();
+		obs_data_set_bool(d, "dock_shown", dockShown);
+		obs_data_set_bool(d, "hdock_shown", hdockShown);
+		obs_data_t *all = obs_data_create();
+		for (Site *s : sites) {
+			obs_data_t *o = obs_data_create();
+			obs_data_set_bool(o, "use", s->use->isChecked());
+			obs_data_set_string(o, "server", s->server->text().trimmed().toUtf8().constData());
+			obs_data_set_string(o, "key", s->key->text().trimmed().toUtf8().constData());
+			obs_data_set_int(o, "screen", s->screen->currentIndex());
+			obs_data_set_int(o, "bitrate", s->bitrate->value());
+			obs_data_set_obj(all, SITES[s->index].id, o);
+			obs_data_release(o);
+		}
+		obs_data_set_obj(d, "sites", all);
+		obs_data_release(all);
+		obs_data_save_json_safe(d, config_file().c_str(), "tmp", "bak");
+		obs_data_release(d);
+	}
+
+	void set_site_status(Site *s, const QString &text, bool failed)
+	{
+		s->failed = failed;
+		s->status->setText(text);
+		bool on = s->running();
+		s->use->setEnabled(!on);
+		s->server->setEnabled(!on);
+		s->key->setEnabled(!on);
+		s->screen->setEnabled(!on);
+		s->bitrate->setEnabled(!on);
+		mark_tab(s);
+	}
+
+	void update_summary()
+	{
+		QStringList on, ng;
+		for (Site *s : sites) {
+			if (s->running())
+				on << SITES[s->index].title;
+			else if (s->failed)
+				ng << SITES[s->index].title;
+		}
+		button->setText(on.isEmpty() ? "配信開始" : "配信終了");
+		QString t = on.isEmpty() ? "止まっています" : "配信中: " + on.join("・");
+		if (!ng.isEmpty())
+			t += "\n始められなかったサイト: " + ng.join("・") + "(タブで理由を見られます)";
+		summary->setText(t);
+	}
+
+	void start_all()
+	{
+		save();
+		int picked = 0;
+		for (Site *s : sites) {
+			if (!s->use->isChecked())
+				continue;
+			picked++;
+			start(s);
+		}
+		update_summary();
+		if (!picked)
+			summary->setText("配信したいサイトのタブで「このサイトに配信する」にチェックを入れてください");
+	}
+
+	void stop_all()
+	{
+		for (Site *s : sites)
+			stop(s, nullptr);
+		update_summary();
+	}
+
+	void start(Site *s)
+	{
+		std::string url = s->server->text().trimmed().toStdString();
+		std::string sk = s->key->text().trimmed().toStdString();
+		if (url.empty()) {
+			set_site_status(s, "サーバーURLを入れてください", true);
+			return;
+		}
+		const int scr = s->screen->currentIndex();
+		video_t *video = scr == SCREEN_HORIZONTAL ? kantan::hcanvas_video() : obs_get_video();
+		if (!video) {
+			set_site_status(s, "横画面がまだ用意できていません(OBSを開き直してください)", true);
+			return;
+		}
+		const int i = s->index;
+		auto name = [i](const char *what) { return std::string("kantan-simulcast-") + what + "-" + SITES[i].id; };
+
+		const char *vid = pick_video_encoder();
+		obs_data_t *vs = obs_data_create();
+		obs_data_set_string(vs, "rate_control", "CBR");
+		obs_data_set_int(vs, "bitrate", s->bitrate->value());
+		obs_data_set_int(vs, "keyint_sec", 2);
+		if (strcmp(vid, "obs_x264") == 0)
+			obs_data_set_string(vs, "preset", "veryfast");
+		s->venc = obs_video_encoder_create(vid, name("video").c_str(), vs, nullptr);
+		obs_data_release(vs);
+
+		obs_data_t *as = obs_data_create();
+		obs_data_set_int(as, "bitrate", 160);
+		s->aenc = obs_audio_encoder_create("ffmpeg_aac", name("audio").c_str(), as, 0, nullptr);
+		obs_data_release(as);
+
+		obs_data_t *ss = obs_data_create();
+		obs_data_set_string(ss, "server", url.c_str());
+		obs_data_set_string(ss, "key", sk.c_str());
+		s->service = obs_service_create("rtmp_custom", name("service").c_str(), ss, nullptr);
+		obs_data_release(ss);
+
+		s->output = obs_output_create("rtmp_output", name("output").c_str(), nullptr, nullptr);
+		if (!s->venc || !s->aenc || !s->service || !s->output) {
+			stop(s, nullptr);
+			set_site_status(s, "配信の準備に失敗しました", true);
+			return;
+		}
+		obs_encoder_set_video(s->venc, video);
+		obs_encoder_set_audio(s->aenc, obs_get_audio());
+		obs_output_set_video_encoder(s->output, s->venc);
+		obs_output_set_audio_encoder(s->output, s->aenc, 0);
+		obs_output_set_service(s->output, s->service);
+		signal_handler_connect(obs_output_get_signal_handler(s->output), "stop", on_output_stop, s);
+
+		if (!obs_output_start(s->output)) {
+			const char *err = obs_output_get_last_error(s->output);
+			QString why = err ? QString::fromUtf8(err) : QString("URLとキーを確かめてください");
+			stop(s, nullptr);
+			set_site_status(s, "始められませんでした: " + why, true);
+			return;
+		}
+		obs_log(LOG_INFO, "[%s] started (%s, screen %d, %d kbps)", SITES[i].id, vid, scr, s->bitrate->value());
+		set_site_status(s, QString("配信中(%1)").arg(SCREEN_LABELS[scr]), false);
+	}
+
+	void stop(Site *s, const QString *why)
+	{
+		if (s->output) {
+			signal_handler_disconnect(obs_output_get_signal_handler(s->output), "stop", on_output_stop, s);
+			if (obs_output_active(s->output))
+				obs_output_force_stop(s->output);
+			obs_output_release(s->output);
+			s->output = nullptr;
+			obs_log(LOG_INFO, "[%s] stopped", SITES[s->index].id);
+		}
+		if (s->service) {
+			obs_service_release(s->service);
+			s->service = nullptr;
+		}
+		if (s->venc) {
+			obs_encoder_release(s->venc);
+			s->venc = nullptr;
+		}
+		if (s->aenc) {
+			obs_encoder_release(s->aenc);
+			s->aenc = nullptr;
+		}
+		if (s->status)
+			set_site_status(s, why ? *why : QString("止まっています"), why != nullptr);
+	}
+};
+
+SimulcastDock *dock = nullptr;
+
+} // namespace
+
+extern "C" void kantan_dock_load(void)
+{
+	kantan::hcanvas_load();
+	dock = new SimulcastDock();
+	if (!obs_frontend_add_dock_by_id("kantan-simulcast", "かんたん同時配信", dock)) {
+		delete dock;
+		dock = nullptr;
+	}
+}
+
+extern "C" void kantan_dock_unload(void)
+{
+	// パネル自体は OBS が片付ける。ここでは配信だけ確実に止める
+	if (dock)
+		dock->shutdown();
+	kantan::hcanvas_unload();
+}
