@@ -28,6 +28,8 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDesktopServices>
+#include <QUrl>
 #include <QSignalBlocker>
 #include <QDockWidget>
 #include <QFormLayout>
@@ -89,15 +91,17 @@ struct SiteDef {
 	const char *id;
 	const char *title;
 	const char *server; // よく使う送り先(空なら手で入れる)
+	const char *page;   // 配信を始める時に開くページ(キーが配信ごとに変わるサイト。無ければ nullptr)
 	int screen;         // Screen
 	int kbps;
 };
 const SiteDef SITES[] = {
-	{"youtube_h", "YouTube 横", "rtmp://a.rtmp.youtube.com/live2", SCREEN_HORIZONTAL, 6000},
-	{"youtube_v", "YouTube 縦", "rtmp://a.rtmp.youtube.com/live2", SCREEN_MAIN, 6000},
-	{"twitch", "Twitch", "rtmp://live.twitch.tv/app", SCREEN_HORIZONTAL, 6000},
-	{"tiktok", "TikTok LIVE", "", SCREEN_MAIN, 6000},
-	{"other", "その他", "", SCREEN_HORIZONTAL, 6000},
+	{"youtube_h", "YouTube 横", "rtmp://a.rtmp.youtube.com/live2", nullptr, SCREEN_HORIZONTAL, 6000},
+	{"youtube_v", "YouTube 縦", "rtmp://a.rtmp.youtube.com/live2", nullptr, SCREEN_MAIN, 6000},
+	{"twitch", "Twitch", "rtmp://live.twitch.tv/app", nullptr, SCREEN_HORIZONTAL, 6000},
+	// TikTok はキーが配信ごとに変わり、ページで「LIVEを開始」を押して始まる
+	{"tiktok", "TikTok LIVE", "", "https://livecenter.tiktok.com/producer", SCREEN_MAIN, 6000},
+	{"other", "その他", "", nullptr, SCREEN_HORIZONTAL, 6000},
 };
 const int SITE_COUNT = (int)(sizeof(SITES) / sizeof(SITES[0]));
 
@@ -115,6 +119,7 @@ struct Site {
 	obs_view_t *view = nullptr; // シーンを選んだ時だけ使う、そのサイト専用の描画
 	QSpinBox *bitrate = nullptr;
 	QLabel *status = nullptr;
+	QCheckBox *openPage = nullptr; // 配信開始の時にページを開く(page のあるサイトだけ)
 	bool failed = false;
 
 	obs_encoder_t *venc = nullptr;
@@ -252,6 +257,19 @@ private:
 		s->status->setWordWrap(true);
 
 		form->addRow(s->use);
+		if (def.page) {
+			auto *pageBtn = new QPushButton("TikTok のページを開く(キーを出す)");
+			s->openPage = new QCheckBox("配信開始の時に、このページも開く");
+			s->openPage->setChecked(true);
+			auto *note = new QLabel("キーは配信ごとに変わります。ページでキーを出して下に入れ、"
+						"「配信開始」のあと、ページで「LIVEを開始」を押してください。");
+			note->setWordWrap(true);
+			const QString url = QString::fromUtf8(def.page);
+			connect(pageBtn, &QPushButton::clicked, [url]() { QDesktopServices::openUrl(QUrl(url)); });
+			form->addRow(pageBtn);
+			form->addRow(s->openPage);
+			form->addRow(note);
+		}
 		form->addRow("サーバーURL", s->server);
 		form->addRow("ストリームキー", keyRow);
 		form->addRow("送る画面", s->screen);
@@ -402,6 +420,8 @@ private:
 			if (!o)
 				continue;
 			s->use->setChecked(old || obs_data_get_bool(o, "use"));
+			if (s->openPage && obs_data_has_user_value(o, "open_page"))
+				s->openPage->setChecked(obs_data_get_bool(o, "open_page"));
 			if (obs_data_has_user_value(o, "server"))
 				s->server->setText(QString::fromUtf8(obs_data_get_string(o, "server")));
 			s->key->setText(QString::fromUtf8(obs_data_get_string(o, "key")));
@@ -441,6 +461,8 @@ private:
 			obs_data_set_string(o, "screen_key", s->wanted.toUtf8().constData());
 			obs_data_set_int(o, "screen", key_is_horizontal(s->wanted) ? SCREEN_HORIZONTAL : SCREEN_MAIN);
 			obs_data_set_int(o, "bitrate", s->bitrate->value());
+			if (s->openPage)
+				obs_data_set_bool(o, "open_page", s->openPage->isChecked());
 			obs_data_set_obj(all, SITES[s->index].id, o);
 			obs_data_release(o);
 		}
@@ -488,6 +510,9 @@ private:
 				continue;
 			picked++;
 			start(s);
+			// TikTok など: 送り始めたら、「LIVEを開始」を押すページを開く
+			if (s->running() && s->openPage && s->openPage->isChecked())
+				QDesktopServices::openUrl(QUrl(QString::fromUtf8(SITES[s->index].page)));
 		}
 		update_summary();
 		if (!picked)
