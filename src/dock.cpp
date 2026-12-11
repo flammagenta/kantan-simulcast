@@ -81,6 +81,7 @@ const SiteDef SITES[] = {
 const int SITE_COUNT = (int)(sizeof(SITES) / sizeof(SITES[0]));
 
 class SimulcastDock;
+extern SimulcastDock *dock;
 
 // 1つのサイトぶんの設定と、配信の部品
 struct Site {
@@ -128,6 +129,9 @@ public:
 
 	~SimulcastDock() override
 	{
+		// OBS がパネルを片付けた後に、片付いたパネルを使わないようにする(使うと空の設定で上書きしていた 12/12)
+		if (dock == this)
+			dock = nullptr;
 		obs_frontend_remove_event_callback(on_event, this);
 		kantan::hcanvas_set_cleanup_callback(nullptr, nullptr);
 		for (Site *s : sites) {
@@ -140,6 +144,11 @@ public:
 	void shutdown()
 	{
 		save();
+		stop_everything();
+	}
+
+	void stop_everything()
+	{
 		for (Site *s : sites)
 			stop(s, nullptr);
 	}
@@ -335,6 +344,9 @@ private:
 
 	void save()
 	{
+		// サイトの欄がまだ無い・もう無い時は保存しない(空の設定で上書きしないため)
+		if ((int)sites.size() != SITE_COUNT)
+			return;
 		obs_data_t *d = obs_data_create();
 		obs_data_set_bool(d, "dock_shown", dockShown);
 		obs_data_set_bool(d, "hdock_shown", hdockShown);
@@ -511,8 +523,8 @@ extern "C" void kantan_dock_load(void)
 
 extern "C" void kantan_dock_unload(void)
 {
-	// パネル自体は OBS が片付ける。ここでは配信だけ確実に止める
+	// パネル自体は OBS が片付ける。ここでは配信だけ確実に止める(設定は終了の知らせの時に保存済み)
 	if (dock)
-		dock->shutdown();
+		dock->stop_everything();
 	kantan::hcanvas_unload();
 }
