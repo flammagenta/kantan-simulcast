@@ -353,10 +353,14 @@ private:
 
 	static void line_loop(const vec2 *p, int n)
 	{
-		gs_render_start(true);
+		// gs_render_start(true) は描いたあと頂点バッファを捨てるが、「使用中」の印が残ったままになる。
+		// そのあと頂点バッファを使わずに描く処理(動画ソースの色変換など)が捨てた物を使って OBS が落ちていた(12/12)。
+		// 使い回しの頂点バッファ(false)で描き、最後に「使用中」を外しておく
+		gs_render_start(false);
 		for (int i = 0; i <= n; i++)
 			gs_vertex2f(p[i % n].x, p[i % n].y);
 		gs_render_stop(GS_LINESTRIP);
+		gs_load_vertexbuffer(nullptr);
 	}
 
 	static void draw(void *data, uint32_t cx, uint32_t cy)
@@ -498,6 +502,9 @@ public:
 	{
 		select_item(nullptr);
 		refresh_scenes();
+		// 開発中の自動テスト用(この環境変数があるときだけ、読み込んだら最初のソースを選ぶ)
+		if (getenv("KANTAN_SIMULCAST_TEST_SELECT") && !rowItems.empty())
+			select_item(rowItems[0]);
 	}
 
 	void clear()
