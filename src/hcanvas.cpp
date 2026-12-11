@@ -1076,6 +1076,24 @@ video_t *hcanvas_video()
 	return v;
 }
 
+std::vector<std::string> hcanvas_scene_names()
+{
+	obs_canvas_t *c = canvas_ref();
+	std::vector<std::string> names = c ? scene_names(c) : std::vector<std::string>();
+	obs_canvas_release(c);
+	return names;
+}
+
+obs_source_t *hcanvas_scene_source(const char *name)
+{
+	obs_canvas_t *c = canvas_ref();
+	obs_scene_t *scene = c ? obs_canvas_get_scene_by_name(c, name) : nullptr;
+	obs_source_t *src = scene ? obs_source_get_ref(obs_scene_get_source(scene)) : nullptr;
+	obs_scene_release(scene);
+	obs_canvas_release(c);
+	return src;
+}
+
 void hcanvas_show_dock()
 {
 	if (!g_dock)
