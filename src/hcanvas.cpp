@@ -481,6 +481,25 @@ public:
 				obs_sceneitem_set_visible(rowItems[row], it->checkState() == Qt::Checked);
 		});
 		connect(sourceList, &QListWidget::itemDoubleClicked, [this](QListWidgetItem *) { open_props(); });
+		// ドラッグで並び替え(上ほど手前)
+		sourceList->setDragDropMode(QAbstractItemView::InternalMove);
+		sourceList->setDefaultDropAction(Qt::MoveAction);
+		connect(sourceList->model(), &QAbstractItemModel::rowsMoved,
+			[this](const QModelIndex &, int start, int, const QModelIndex &, int dest) {
+				if (refreshing || start < 0 || start >= (int)rowItems.size())
+					return;
+				const int n = (int)rowItems.size();
+				const int newRow = dest > start ? dest - 1 : dest;
+				obs_sceneitem_t *item = rowItems[start];
+				obs_sceneitem_addref(item);
+				// 一覧を作り直すのは、Qt がドラッグの処理を終えてから
+				QTimer::singleShot(0, this, [this, item, n, newRow]() {
+					obs_sceneitem_set_order_position(item, n - 1 - std::clamp(newRow, 0, n - 1));
+					select_item(item);
+					obs_sceneitem_release(item);
+					refresh_sources();
+				});
+			});
 
 		preview->onPress = [this](QMouseEvent *e) { press(e); };
 		preview->onMove = [this](QMouseEvent *e) { drag(e); };
