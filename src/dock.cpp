@@ -719,6 +719,13 @@ private:
 		}
 		obs_video_info ovi;
 		obs_get_video_info(&ovi);
+		// 配信の色の形式は、OBS の設定に関係なく、どのスマホでも再生できる物(NV12 = 4:2:0)に固定する。
+		// OBS が透過録画用(BGRA・RGB・I444)だと H.264 が High 4:4:4 になり、TikTok のように送った映像をそのまま配るサイトで、
+		// 端末によって固まる(スマホの多くは 4:4:4 をハードウェアで再生できない)。10ビット・HDR の設定の時も同じ
+		ovi.output_format = VIDEO_FORMAT_NV12;
+		ovi.colorspace = VIDEO_CS_709;
+		ovi.range = VIDEO_RANGE_PARTIAL;
+		ovi.gpu_conversion = true;
 		if (horiz) {
 			ovi.base_width = ovi.output_width = kantan::H_WIDTH;
 			ovi.base_height = ovi.output_height = kantan::H_HEIGHT;
