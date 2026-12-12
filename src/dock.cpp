@@ -41,7 +41,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTabWidget>
+#include <QTimer>
 #include <QVBoxLayout>
+#include <QWheelEvent>
 #include <QWidget>
 
 #include <functional>
@@ -85,6 +87,10 @@ public:
 			beforePopup();
 		QComboBox::showPopup();
 	}
+
+protected:
+	// 配信中にマウスのホイールが当たっただけで画面が切り替わらないようにする(選ぶ時はクリック)
+	void wheelEvent(QWheelEvent *e) override { e->ignore(); }
 };
 
 struct SiteDef {
@@ -116,7 +122,7 @@ struct Site {
 	QLineEdit *server = nullptr, *key = nullptr;
 	SceneCombo *screen = nullptr;
 	QString wanted; // 保存されていた「送る画面」(シーンがまだ読み込まれていない時のため)
-	obs_view_t *view = nullptr; // シーンを選んだ時だけ使う、そのサイト専用の描画
+	obs_view_t *view = nullptr; // そのサイト専用の描画。配信中は、ここに入れるシーンを替えて画面を切り替える
 	QSpinBox *bitrate = nullptr;
 	QLabel *status = nullptr;
 	QCheckBox *openPage = nullptr; // 配信開始の時にページを開く(page のあるサイトだけ)
@@ -149,6 +155,14 @@ public:
 		box->addStretch(1);
 
 		connect(button, &QPushButton::clicked, [this]() { any_running() ? stop_all() : start_all(); });
+
+		// 配信中、OBSや横画面でシーンを替えた時に、送っている画面も合わせる
+		follow = new QTimer(this);
+		follow->setInterval(50);
+		connect(follow, &QTimer::timeout, [this]() {
+			for (Site *s : sites)
+				refresh_view(s);
+		});
 
 		load();
 		obs_frontend_add_event_callback(on_event, this);
@@ -220,6 +234,8 @@ private:
 	QLabel *summary;
 	bool dockShown = false;
 	bool hdockShown = false;
+	QTimer *follow = nullptr;
+	bool changingCollection = false; // シーンコレクションの切り替え中は、シーンに触らない
 
 	Site *make_site(int i)
 	{
@@ -243,10 +259,13 @@ private:
 		s->wanted = key_of_screen(def.screen);
 		fill_screens(s);
 		s->screen->beforePopup = [this, s]() { fill_screens(s); };
-		connect(s->screen, &QComboBox::currentIndexChanged, [s](int) {
+		connect(s->screen, &QComboBox::currentIndexChanged, [this, s](int) {
 			const QString k = s->screen->currentData().toString();
-			if (!k.isEmpty())
-				s->wanted = k;
+			if (k.isEmpty() || k == s->wanted)
+				return;
+			s->wanted = k;
+			if (s->running())
+				switch_live(s);
 		});
 		s->bitrate = new QSpinBox;
 		s->bitrate->setRange(500, 51000);
@@ -289,16 +308,23 @@ private:
 		const QString keep = s->wanted;
 		QSignalBlocker block(s->screen);
 		s->screen->clear();
-		s->screen->addItem("OBSの画面(いま映しているもの)", KEY_MAIN);
-		s->screen->addItem("横画面(いま映しているもの)", KEY_H);
+		// 配信中は映像の縦横を変えられないので、同じ向きの画面だけを出す
+		const bool showV = !s->running() || !key_is_horizontal(keep);
+		const bool showH = !s->running() || key_is_horizontal(keep);
+		if (showV)
+			s->screen->addItem("OBSの画面(いま映しているもの)", KEY_MAIN);
+		if (showH)
+			s->screen->addItem("横画面(いま映しているもの)", KEY_H);
 		obs_frontend_source_list list = {};
 		obs_frontend_get_scenes(&list);
-		for (size_t i = 0; i < list.sources.num; i++) {
+		for (size_t i = 0; showV && i < list.sources.num; i++) {
 			const QString n = QString::fromUtf8(obs_source_get_name(list.sources.array[i]));
 			s->screen->addItem("縦のシーン: " + n, "v:" + n);
 		}
 		obs_frontend_source_list_free(&list);
 		for (const std::string &name : kantan::hcanvas_scene_names()) {
+			if (!showH)
+				break;
 			const QString n = QString::fromUtf8(name.c_str());
 			s->screen->addItem("横のシーン: " + n, "hs:" + n);
 		}
@@ -316,8 +342,41 @@ private:
 	void fill_all_screens()
 	{
 		for (Site *s : sites)
-			if (!s->running())
-				fill_screens(s);
+			fill_screens(s);
+	}
+
+	// 「送る画面」の中身(強い参照を返す。使い終わったら obs_source_release)。無ければ nullptr
+	static obs_source_t *screen_source(const QString &key)
+	{
+		if (key == KEY_MAIN)
+			return obs_get_output_source(0); // OBS本体の画面(切り替えの効果もそのまま映る)
+		if (key == KEY_H)
+			return kantan::hcanvas_current_source();
+		const std::string name = key.mid(key.indexOf(':') + 1).toStdString();
+		return key.startsWith("hs:") ? kantan::hcanvas_scene_source(name.c_str()) : obs_get_source_by_name(name.c_str());
+	}
+
+	// 送っている画面を、いまの選び方に合わせる(替わっていなければ何もしない)
+	void refresh_view(Site *s)
+	{
+		if (!s->view || changingCollection)
+			return;
+		obs_source_t *want = screen_source(s->wanted);
+		obs_source_t *now = obs_view_get_source(s->view, 0);
+		// 見つからない時(名前の変更・削除)は、消されていなければ今の映像のまま続ける
+		if (want ? want != now : (now && obs_source_removed(now)))
+			obs_view_set_source(s->view, 0, want);
+		obs_source_release(now);
+		obs_source_release(want);
+	}
+
+	// 配信中に「送る画面」を選び直した時: 配信は続けたまま、映像だけ替える
+	void switch_live(Site *s)
+	{
+		refresh_view(s);
+		obs_log(LOG_INFO, "[%s] switched screen while live", SITES[s->index].id);
+		set_site_status(s, QString("配信中(%1)").arg(s->screen->currentText()), false);
+		save();
 	}
 
 	void mark_tab(Site *s)
@@ -342,8 +401,11 @@ private:
 	{
 		auto *self = static_cast<SimulcastDock *>(data);
 		switch (event) {
-		case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
 		case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGED:
+			self->changingCollection = false;
+			self->fill_all_screens();
+			break;
+		case OBS_FRONTEND_EVENT_SCENE_LIST_CHANGED:
 			self->fill_all_screens();
 			break;
 		case OBS_FRONTEND_EVENT_SCENE_COLLECTION_CHANGING:
@@ -351,14 +413,21 @@ private:
 			for (Site *s : self->sites)
 				if (s->running() && s->wanted.startsWith("v:"))
 					self->stop(s, nullptr);
+			// 「OBSの画面」を送っているサイトは続ける。古いシーンをつかんだままにしないよう、いったん外す
+			self->changingCollection = true;
+			for (Site *s : self->sites)
+				if (s->view)
+					obs_view_set_source(s->view, 0, nullptr);
 			self->update_summary();
 			break;
 		case OBS_FRONTEND_EVENT_FINISHED_LOADING:
+			self->changingCollection = false;
 			self->fill_all_screens();
 			self->show_dock_first_time();
 			// 開発中の自動テスト用(この環境変数があるときだけ、起動したらすぐ配信を始める)
 			if (getenv("KANTAN_SIMULCAST_TEST_AUTOSTART"))
 				self->start_all();
+			self->test_switches();
 			break;
 		case OBS_FRONTEND_EVENT_EXIT:
 			self->shutdown();
@@ -480,7 +549,7 @@ private:
 		s->use->setEnabled(!on);
 		s->server->setEnabled(!on);
 		s->key->setEnabled(!on);
-		s->screen->setEnabled(!on);
+		s->screen->setToolTip(on ? "配信中でも選び直せます(同じ向きの画面だけ)" : "");
 		s->bitrate->setEnabled(!on);
 		mark_tab(s);
 	}
@@ -494,6 +563,10 @@ private:
 			else if (s->failed)
 				ng << SITES[s->index].title;
 		}
+		if (on.isEmpty())
+			follow->stop();
+		else if (!follow->isActive())
+			follow->start();
 		button->setText(on.isEmpty() ? "配信開始" : "配信終了");
 		QString t = on.isEmpty() ? "止まっています" : "配信中: " + on.join("・");
 		if (!ng.isEmpty())
@@ -519,6 +592,32 @@ private:
 			summary->setText("配信したいサイトのタブで「このサイトに配信する」にチェックを入れてください");
 	}
 
+	// 開発中の自動テスト用: KANTAN_SIMULCAST_TEST_SWITCH="サイト=送る画面;..." を、起動の10秒後から5秒おきに選ぶ
+	void test_switches()
+	{
+		const QStringList steps = qEnvironmentVariable("KANTAN_SIMULCAST_TEST_SWITCH").split(';', Qt::SkipEmptyParts);
+		for (int n = 0; n < steps.size(); n++) {
+			const QString site = steps[n].section('=', 0, 0), key = steps[n].section('=', 1);
+			QTimer::singleShot(10000 + n * 5000, this, [this, site, key]() {
+				if (site == "obs") { // OBS本体のシーンを切り替える
+					obs_source_t *scene = obs_get_source_by_name(key.toUtf8().constData());
+					obs_frontend_set_current_scene(scene);
+					obs_source_release(scene);
+					return;
+				}
+				for (Site *s : sites) {
+					if (site != SITES[s->index].id)
+						continue;
+					fill_screens(s);
+					const int at = s->screen->findData(key);
+					obs_log(LOG_INFO, "test switch %s: %s", SITES[s->index].id, at < 0 ? "not listed" : "ok");
+					if (at >= 0)
+						s->screen->setCurrentIndex(at);
+				}
+			});
+		}
+	}
+
 	void stop_all()
 	{
 		for (Site *s : sites)
@@ -536,42 +635,35 @@ private:
 		}
 		const QString key = s->wanted.isEmpty() ? QString(KEY_MAIN) : s->wanted;
 		const QString label = s->screen->currentText();
-		video_t *video = nullptr;
-		if (key == KEY_MAIN) {
-			video = obs_get_video();
-		} else if (key == KEY_H) {
-			video = kantan::hcanvas_video();
-			if (!video) {
-				set_site_status(s, "横画面がまだ用意できていません(OBSを開き直してください)", true);
-				return;
-			}
-		} else {
-			// 選んだシーンだけを、このサイト専用に描く(縦のシーンはOBSと同じ大きさ、横のシーンは横画面の大きさ)
-			const bool horiz = key.startsWith("hs:");
-			const std::string name = key.mid(key.indexOf(':') + 1).toStdString();
-			obs_source_t *src = horiz ? kantan::hcanvas_scene_source(name.c_str()) : obs_get_source_by_name(name.c_str());
-			if (!src) {
-				set_site_status(s, QString("シーン「%1」が見つかりません。送る画面を選び直してください").arg(QString::fromStdString(name)), true);
-				return;
-			}
-			obs_video_info ovi;
-			obs_get_video_info(&ovi);
-			if (horiz) {
-				ovi.base_width = ovi.output_width = kantan::H_WIDTH;
-				ovi.base_height = ovi.output_height = kantan::H_HEIGHT;
-			} else {
-				ovi.output_width = ovi.base_width;
-				ovi.output_height = ovi.base_height;
-			}
-			s->view = obs_view_create();
-			obs_view_set_source(s->view, 0, src);
-			obs_source_release(src);
-			video = obs_view_add2(s->view, &ovi);
-			if (!video) {
-				stop(s, nullptr);
-				set_site_status(s, "シーンの映像を用意できませんでした", true);
-				return;
-			}
+		const bool horiz = key_is_horizontal(key);
+		s->wanted = key;
+		// 選んだ画面を、このサイト専用に描く(縦はOBSと同じ大きさ、横は横画面の大きさ)。
+		// いつも専用の描画を通すので、配信を止めずに中身のシーンを替えられる
+		obs_source_t *src = screen_source(key);
+		if (!src) {
+			if (key == KEY_MAIN || key == KEY_H)
+				set_site_status(s, "画面がまだ用意できていません(OBSを開き直してください)", true);
+			else
+				set_site_status(s, QString("シーン「%1」が見つかりません。送る画面を選び直してください").arg(key.mid(key.indexOf(':') + 1)), true);
+			return;
+		}
+		obs_video_info ovi;
+		obs_get_video_info(&ovi);
+		if (horiz) {
+			ovi.base_width = ovi.output_width = kantan::H_WIDTH;
+			ovi.base_height = ovi.output_height = kantan::H_HEIGHT;
+		} else if (key != KEY_MAIN) {
+			ovi.output_width = ovi.base_width;
+			ovi.output_height = ovi.base_height;
+		}
+		s->view = obs_view_create();
+		obs_view_set_source(s->view, 0, src);
+		obs_source_release(src);
+		video_t *video = obs_view_add2(s->view, &ovi);
+		if (!video) {
+			stop(s, nullptr);
+			set_site_status(s, "シーンの映像を用意できませんでした", true);
+			return;
 		}
 		const int scr = key_is_horizontal(key) ? SCREEN_HORIZONTAL : SCREEN_MAIN;
 		const int i = s->index;

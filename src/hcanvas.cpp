@@ -1110,6 +1110,14 @@ std::vector<std::string> hcanvas_scene_names()
 	return names;
 }
 
+obs_source_t *hcanvas_current_source()
+{
+	obs_canvas_t *c = canvas_ref();
+	obs_source_t *s = c ? obs_canvas_get_channel(c, 0) : nullptr;
+	obs_canvas_release(c);
+	return s;
+}
+
 obs_source_t *hcanvas_scene_source(const char *name)
 {
 	obs_canvas_t *c = canvas_ref();
