@@ -34,6 +34,6 @@ if(ENABLE_QT)
   )
 endif()
 
-target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/dock.cpp src/hcanvas.cpp src/kantan.hpp)
+target_sources(${CMAKE_PROJECT_NAME} PRIVATE src/plugin-main.c src/dock.cpp src/hcanvas.cpp src/siteaudio.cpp src/audiolist.cpp src/audiolist.hpp src/kantan.hpp)
 
 set_target_properties_plugin(${CMAKE_PROJECT_NAME} PROPERTIES OUTPUT_NAME ${_name})

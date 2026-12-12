@@ -23,6 +23,7 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <obs-module.h>
 #include <obs-frontend-api.h>
 #include <plugin-support.h>
+#include "audiolist.hpp"
 #include "kantan.hpp"
 #include <util/platform.h>
 
@@ -39,6 +40,9 @@ with this program. If not, see <https://www.gnu.org/licenses/>
 #include <QMetaObject>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QSlider>
+#include <QToolButton>
 #include <QSpinBox>
 #include <QTabWidget>
 #include <QTimer>
@@ -123,6 +127,8 @@ struct Site {
 	SceneCombo *screen = nullptr;
 	QString wanted; // 保存されていた「送る画面」(シーンがまだ読み込まれていない時のため)
 	obs_view_t *view = nullptr; // そのサイト専用の描画。配信中は、ここに入れるシーンを替えて画面を切り替える
+	kantan::SiteAudio *audio = nullptr; // そのサイト専用の音(選んだ画面で鳴る音だけ)
+	kantan::AudioList *sounds = nullptr;
 	QSpinBox *bitrate = nullptr;
 	QLabel *status = nullptr;
 	QCheckBox *openPage = nullptr; // 配信開始の時にページを開く(page のあるサイトだけ)
@@ -149,10 +155,9 @@ public:
 		summary->setWordWrap(true);
 
 		auto *box = new QVBoxLayout(this);
-		box->addWidget(tabs);
+		box->addWidget(tabs, 1); // 余った高さは、音の一覧が使う
 		box->addWidget(button);
 		box->addWidget(summary);
-		box->addStretch(1);
 
 		connect(button, &QPushButton::clicked, [this]() { any_running() ? stop_all() : start_all(); });
 
@@ -178,6 +183,8 @@ public:
 		kantan::hcanvas_set_cleanup_callback(nullptr, nullptr);
 		for (Site *s : sites) {
 			stop(s, nullptr);
+			s->sounds->clear();
+			kantan::site_audio_destroy(s->audio);
 			delete s;
 		}
 		sites.clear();
@@ -187,6 +194,14 @@ public:
 	{
 		save();
 		stop_everything();
+		changingCollection = true; // この後 OBS がシーンを片付けるので、もう触らない
+		clear_sounds();
+	}
+
+	void clear_sounds()
+	{
+		for (Site *s : sites)
+			s->sounds->clear();
 	}
 
 	void stop_everything()
@@ -243,9 +258,12 @@ private:
 		auto *s = new Site;
 		s->owner = this;
 		s->index = i;
+		s->audio = kantan::site_audio_create();
 
 		auto *page = new QWidget;
-		auto *form = new QFormLayout(page);
+		auto *pageBox = new QVBoxLayout(page);
+		auto *form = new QFormLayout;
+		pageBox->addLayout(form);
 		s->use = new QCheckBox("このサイトに配信する");
 		s->server = new QLineEdit(def.server);
 		s->server->setPlaceholderText("rtmp://...");
@@ -264,6 +282,7 @@ private:
 			if (k.isEmpty() || k == s->wanted)
 				return;
 			s->wanted = k;
+			s->sounds->refresh();
 			if (s->running())
 				switch_live(s);
 		});
@@ -293,8 +312,21 @@ private:
 		form->addRow("ストリームキー", keyRow);
 		form->addRow("送る画面", s->screen);
 		form->addRow("画質", s->bitrate);
-		form->addRow(s->status);
-		tabs->addTab(page, def.title);
+		auto *soundTitle = new QLabel("鳴る音(送る画面で選んだシーンの音)");
+		soundTitle->setToolTip("このサイトへ流れる音です。音量とミュートは OBS の音声ミキサーと共通で、ほかのサイトでも同じになります");
+		pageBox->addWidget(soundTitle);
+		s->sounds = new kantan::AudioList([this, s]() { return changingCollection ? nullptr : screen_source(s->wanted); });
+		pageBox->addWidget(s->sounds);
+		pageBox->addWidget(s->status);
+		pageBox->addStretch(1);
+		// パネルが低い時は、文字が重ならないようにスクロールさせる
+		auto *scroll = new QScrollArea;
+		scroll->setWidget(page);
+		scroll->setWidgetResizable(true);
+		scroll->setFrameShape(QFrame::NoFrame);
+		scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+		scroll->setMinimumWidth(page->minimumSizeHint().width() + 20);
+		tabs->addTab(scroll, def.title);
 
 		connect(showKey, &QCheckBox::toggled,
 			[s](bool on) { s->key->setEchoMode(on ? QLineEdit::Normal : QLineEdit::Password); });
@@ -366,6 +398,11 @@ private:
 		// 見つからない時(名前の変更・削除)は、消されていなければ今の映像のまま続ける
 		if (want ? want != now : (now && obs_source_removed(now)))
 			obs_view_set_source(s->view, 0, want);
+		// 音も同じシーンに合わせる(デスクトップ音声・マイクが変わった時もここで付いていく)
+		if (want)
+			kantan::site_audio_set_scene(s->audio, want);
+		else if (!now || obs_source_removed(now))
+			kantan::site_audio_set_scene(s->audio, nullptr);
 		obs_source_release(now);
 		obs_source_release(want);
 	}
@@ -416,8 +453,11 @@ private:
 			// 「OBSの画面」を送っているサイトは続ける。古いシーンをつかんだままにしないよう、いったん外す
 			self->changingCollection = true;
 			for (Site *s : self->sites)
-				if (s->view)
+				if (s->view) {
 					obs_view_set_source(s->view, 0, nullptr);
+					kantan::site_audio_set_scene(s->audio, nullptr);
+				}
+			self->clear_sounds();
 			self->update_summary();
 			break;
 		case OBS_FRONTEND_EVENT_FINISHED_LOADING:
@@ -592,13 +632,43 @@ private:
 			summary->setText("配信したいサイトのタブで「このサイトに配信する」にチェックを入れてください");
 	}
 
-	// 開発中の自動テスト用: KANTAN_SIMULCAST_TEST_SWITCH="サイト=送る画面;..." を、起動の10秒後から5秒おきに選ぶ
+	// 開発中の自動テスト用: KANTAN_SIMULCAST_TEST_SWITCH="サイト=送る画面;..." を、起動の10秒後から5秒おきに選ぶ。
+	// ほかに obs=シーン(OBS本体の切り替え)・stop=・start=・tab=サイト・grab=画像の保存先・
+	// volume=0〜1000 と mute=(開いているタブの、いちばん上の音)・collection=名前 が使える
 	void test_switches()
 	{
 		const QStringList steps = qEnvironmentVariable("KANTAN_SIMULCAST_TEST_SWITCH").split(';', Qt::SkipEmptyParts);
 		for (int n = 0; n < steps.size(); n++) {
 			const QString site = steps[n].section('=', 0, 0), key = steps[n].section('=', 1);
 			QTimer::singleShot(10000 + n * 5000, this, [this, site, key]() {
+				if (site == "stop")
+					return stop_all();
+				if (site == "start")
+					return start_all();
+				if (site == "volume" || site == "mute") {
+					QWidget *list = sites[tabs->currentIndex()]->sounds;
+					if (auto *slider = list->findChild<QSlider *>(); slider && site == "volume")
+						slider->setValue(key.toInt());
+					if (auto *mute = list->findChild<QToolButton *>(); mute && site == "mute")
+						mute->click();
+					return;
+				}
+				if (site == "collection")
+					return obs_frontend_set_current_scene_collection(key.toUtf8().constData());
+				if (site == "grab") {
+					grab().save(key);
+					return;
+				}
+				if (site == "tab") {
+					if (auto *d = qobject_cast<QDockWidget *>(parentWidget())) {
+						d->show();
+						d->raise();
+					}
+					for (Site *s : sites)
+						if (key == SITES[s->index].id)
+							tabs->setCurrentIndex(s->index);
+					return;
+				}
 				if (site == "obs") { // OBS本体のシーンを切り替える
 					obs_source_t *scene = obs_get_source_by_name(key.toUtf8().constData());
 					obs_frontend_set_current_scene(scene);
@@ -665,6 +735,13 @@ private:
 			set_site_status(s, "シーンの映像を用意できませんでした", true);
 			return;
 		}
+		audio_t *audio = kantan::site_audio_start(s->audio, s->view, SITES[s->index].id);
+		if (!audio) {
+			stop(s, nullptr);
+			set_site_status(s, "音を用意できませんでした", true);
+			return;
+		}
+		refresh_view(s); // 音を選んだシーンに合わせる
 		const int scr = key_is_horizontal(key) ? SCREEN_HORIZONTAL : SCREEN_MAIN;
 		const int i = s->index;
 		auto name = [i](const char *what) { return std::string("kantan-simulcast-") + what + "-" + SITES[i].id; };
@@ -697,7 +774,7 @@ private:
 			return;
 		}
 		obs_encoder_set_video(s->venc, video);
-		obs_encoder_set_audio(s->aenc, obs_get_audio());
+		obs_encoder_set_audio(s->aenc, audio);
 		obs_output_set_video_encoder(s->output, s->venc);
 		obs_output_set_audio_encoder(s->output, s->aenc, 0);
 		obs_output_set_service(s->output, s->service);
@@ -736,6 +813,7 @@ private:
 			obs_encoder_release(s->aenc);
 			s->aenc = nullptr;
 		}
+		kantan::site_audio_stop(s->audio);
 		if (s->view) {
 			obs_view_remove(s->view);
 			obs_view_set_source(s->view, 0, nullptr);
@@ -753,6 +831,7 @@ SimulcastDock *dock = nullptr;
 
 extern "C" void kantan_dock_load(void)
 {
+	kantan::site_audio_register();
 	kantan::hcanvas_load();
 	dock = new SimulcastDock();
 	if (!obs_frontend_add_dock_by_id("kantan-simulcast", "かんたん同時配信", dock)) {
