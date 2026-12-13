@@ -101,7 +101,7 @@ struct SiteDef {
 	const char *id;
 	const char *title;
 	const char *server; // よく使う送り先(空なら手で入れる)
-	const char *page;   // 配信を始める時に開くページ(キーが配信ごとに変わるサイト。無ければ nullptr)
+	const char *page;   // 配信を始める時に開くページ(ページで配信を始めるサイト。無ければ nullptr)
 	int screen;         // Screen
 	int kbps;
 };
@@ -109,7 +109,7 @@ const SiteDef SITES[] = {
 	{"youtube_h", "YouTube 横", "rtmp://a.rtmp.youtube.com/live2", nullptr, SCREEN_HORIZONTAL, 6000},
 	{"youtube_v", "YouTube 縦", "rtmp://a.rtmp.youtube.com/live2", nullptr, SCREEN_MAIN, 6000},
 	{"twitch", "Twitch", "rtmp://live.twitch.tv/app", nullptr, SCREEN_HORIZONTAL, 6000},
-	// TikTok はキーが配信ごとに変わり、ページで「LIVEを開始」を押して始まる
+	// TikTok は、ページで「LIVEを開始」を押して始まる(キーは、ふつうは次からも同じ)
 	{"tiktok", "TikTok LIVE", "", "https://livecenter.tiktok.com/producer", SCREEN_MAIN, 6000},
 	{"other", "その他", "", nullptr, SCREEN_HORIZONTAL, 6000},
 };
@@ -299,7 +299,7 @@ private:
 			auto *pageBtn = new QPushButton("TikTok のページを開く(キーを出す)");
 			s->openPage = new QCheckBox("配信開始の時に、このページも開く");
 			s->openPage->setChecked(true);
-			auto *note = new QLabel("キーは配信ごとに変わります。ページでキーを出して下に入れ、"
+			auto *note = new QLabel("キーは、はじめの1回だけページで出して下に入れます(ふつうは次からも同じです)。"
 						"「配信開始」のあと、ページで「LIVEを開始」を押してください。");
 			note->setWordWrap(true);
 			const QString url = QString::fromUtf8(def.page);
